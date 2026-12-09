@@ -1,4 +1,4 @@
 from fastapi import APIRouter
 
 router = APIRouter()
-# TODO: Implement attendance endpoints (Backend Developer 1)
+# TODO: Implement attendance and dashboard endpoints (Backend Developer 1)

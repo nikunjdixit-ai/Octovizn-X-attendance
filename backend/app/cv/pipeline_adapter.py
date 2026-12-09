@@ -30,19 +30,28 @@ class CVPipelineAdapter:
         self._stop_requested = False
 
     def configure_file(self, video_path: str, registry_dir: str) -> None:
-        self._source_type = "file"
-        self._source_path = video_path
-        self._registry_dir = registry_dir
+        with self._state_lock:
+            if self._state != "queued":
+                raise RuntimeError("Cannot change configuration after pipeline start.")
+            self._source_type = "file"
+            self._source_path = video_path
+            self._registry_dir = registry_dir
 
     def configure_rtsp(self, rtsp_url: str, registry_dir: str) -> None:
-        self._source_type = "rtsp"
-        self._source_path = rtsp_url
-        self._registry_dir = registry_dir
+        with self._state_lock:
+            if self._state != "queued":
+                raise RuntimeError("Cannot change configuration after pipeline start.")
+            self._source_type = "rtsp"
+            self._source_path = rtsp_url
+            self._registry_dir = registry_dir
 
     def configure_webcam(self, device_index: int | str = 0, registry_dir: str = "") -> None:
-        self._source_type = "webcam"
-        self._source_path = str(device_index)
-        self._registry_dir = registry_dir
+        with self._state_lock:
+            if self._state != "queued":
+                raise RuntimeError("Cannot change configuration after pipeline start.")
+            self._source_type = "webcam"
+            self._source_path = str(device_index)
+            self._registry_dir = registry_dir
 
     def _validate_configuration(self) -> None:
         if self._source_type not in {"file", "rtsp", "webcam"}:
@@ -243,6 +252,12 @@ class CVPipelineAdapter:
 
     def get_results(self) -> Dict[str, Any]:
         return self._results if self._results is not None else {}
+
+    def get_error(self) -> Optional[str]:
+        with self._state_lock:
+            if self._error is None:
+                return None
+            return str(self._error) or type(self._error).__name__
 
     def get_status(self) -> str:
        with self._state_lock:

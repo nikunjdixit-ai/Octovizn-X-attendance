@@ -33,10 +33,9 @@ This is the backend foundation for the OctoVizn X MPGI project. It is built with
    ```
    **Note**: Never commit the `.env` file containing secrets.
 
-4. **Run FastAPI:**
+4. **Run FastAPI (from the repository root):**
    ```bash
-   cd backend
-   uvicorn app.main:app --reload
+   .venv\Scripts\python.exe -m uvicorn backend.app.main:app --reload
    ```
 
 5. **Health Endpoint:**

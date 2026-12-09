@@ -1,6 +1,6 @@
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
 from sqlalchemy.orm import declarative_base
-from app.core.config import settings
+from backend.app.core.config import settings
 
 # Database foundation using SQLAlchemy 2.x
 # Note: Do not require a live database connection during import

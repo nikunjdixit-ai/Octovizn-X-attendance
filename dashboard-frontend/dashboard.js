@@ -23,6 +23,8 @@
   /* Formspree endpoint for the settings feedback form.
      Replace this with the real form link when it is ready. */
   const FORMSPREE_ENDPOINT = "https://formspree.io/f/yourFormId";
+  const API_BASE_URL = "http://127.0.0.1:8000/api/v1/processing";
+  const POLL_INTERVAL_MS = 1500;
 
   const KEY_NAME = "trace_user_name";
   const PREF_SOUND = "trace_pref_sound";
@@ -75,6 +77,13 @@
   }
   function slug(str){
     return str.replace(/[^a-zA-Z0-9]+/g, "_");
+  }
+  function todayStamp(){
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    return year + "-" + month + "-" + day;
   }
 
   /* ---------- shared helpers ---------- */
@@ -282,6 +291,126 @@
   const attendanceHint = document.getElementById("attendanceHint");
   let attendanceRunning = false;
   let lastResults = [];
+  let pollTimer = null;
+  let activeRunId = 0;
+
+  function clearPollTimer(){
+    if (pollTimer !== null){
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function setRosterState(state, label){
+    Array.from(rosterList.children).forEach(function(row){
+      const status = row.querySelector(".roster-status");
+      if (status){
+        status.dataset.state = state;
+        status.textContent = label;
+      }
+    });
+  }
+
+  function setProcessingControls(running){
+    attendanceRunning = running;
+    videoDeleteBtn.disabled = running;
+    rtspDeleteBtn.disabled = running;
+    sourceTabs.forEach(function(t){ t.disabled = running; });
+    Array.from(classGrid.children).forEach(function(chip){ chip.disabled = running; });
+    if (running){
+      markBtn.disabled = true;
+      videoZone.setAttribute("aria-disabled", "true");
+    } else {
+      videoZone.removeAttribute("aria-disabled");
+      markBtn.disabled = !(hasSource() && activeClass);
+    }
+  }
+
+  function parseJsonResponse(res){
+    return res.text().then(function(text){
+      if (!text) return null;
+      try{
+        return JSON.parse(text);
+      } catch(err){
+        return null;
+      }
+    });
+  }
+
+  function extractErrorMessage(data, fallback){
+    if (data && typeof data.detail === "string" && data.detail) return data.detail;
+    if (data && Array.isArray(data.detail) && data.detail.length > 0 && data.detail[0] && data.detail[0].msg){
+      return data.detail[0].msg;
+    }
+    if (data && typeof data.error === "string" && data.error) return data.error;
+    return fallback;
+  }
+
+  function normalizeResults(rawResults){
+    const includeConfidence = localStorage.getItem(PREF_CONFIDENCE) === "1";
+    return rawResults.map(function(item){
+      const name = item && item.name ? String(item.name) : "Unknown";
+      const rawStatus = item && item.status ? String(item.status).toLowerCase() : "absent";
+      const status = rawStatus === "present" ? "present" : "absent";
+      const entry = { name: name, status: status };
+      if (includeConfidence && item && typeof item.confidence === "number"){
+        entry.confidence = Number(item.confidence.toFixed(2));
+      }
+      return entry;
+    });
+  }
+
+  function applyAttendanceResults(results){
+    const existingRows = Array.from(rosterList.children);
+    const byName = new Map();
+    existingRows.forEach(function(row){
+      const nameEl = row.querySelector(".roster-name");
+      if (nameEl){
+        byName.set(nameEl.textContent.trim().toLowerCase(), row);
+      }
+    });
+
+    let matchedCount = 0;
+    results.forEach(function(item){
+      if (byName.has(item.name.trim().toLowerCase())){
+        matchedCount += 1;
+      }
+    });
+
+    if (matchedCount === 0 && results.length > 0){
+      rosterList.innerHTML = "";
+      results.forEach(function(item){
+        const row = document.createElement("div");
+        row.className = "roster-row";
+        row.innerHTML =
+          '<span class="roster-name">' + escapeHtml(item.name) + '</span>' +
+          '<span class="roster-status" data-state="' + escapeHtml(item.status) + '">[ ' + escapeHtml(item.status) + ' ]</span>';
+        rosterList.appendChild(row);
+      });
+      return;
+    }
+
+    setRosterState("pending", "[ ]");
+
+    results.forEach(function(item){
+      const key = item.name.trim().toLowerCase();
+      let row = byName.get(key);
+      if (!row){
+        row = document.createElement("div");
+        row.className = "roster-row";
+        row.innerHTML =
+          '<span class="roster-name">' + escapeHtml(item.name) + '</span>' +
+          '<span class="roster-status" data-state="pending">[ ]</span>';
+        rosterList.appendChild(row);
+        byName.set(key, row);
+      }
+      const statusEl = row.querySelector(".roster-status");
+      if (statusEl){
+        statusEl.dataset.state = item.status;
+        statusEl.textContent = "[ " + item.status + " ]";
+      }
+    });
+  }
 
   function renderRoster(className){
     terminalIdle.hidden = true;
@@ -321,54 +450,123 @@
   });
 
   function runAttendance(){
-    attendanceRunning = true;
-    markBtn.disabled = true;
-    videoZone.setAttribute("aria-disabled", "true");
-    sourceTabs.forEach(function(t){ t.disabled = true; });
-    Array.from(classGrid.children).forEach(function(chip){ chip.disabled = true; });
-    attendanceHint.textContent = "Checking the video against " + activeClass + ".";
-
-    const rows = Array.from(rosterList.children);
-    let i = 0;
-
-    function step(){
-      if (i >= rows.length){
-        finishAttendance();
-        return;
-      }
-      const row = rows[i];
-      const status = row.querySelector(".roster-status");
-      status.dataset.state = "checking";
-      status.textContent = "[ checking ]";
-
-      setTimeout(function(){
-        const present = Math.random() < 0.78;
-        status.dataset.state = present ? "present" : "absent";
-        status.textContent = present ? "[ present ]" : "[ absent ]";
-        const confidence = present ? 0.86 + Math.random() * 0.13 : Math.random() * 0.42;
-        lastResults.push({
-          name: row.querySelector(".roster-name").textContent,
-          status: present ? "present" : "absent",
-          confidence: localStorage.getItem(PREF_CONFIDENCE) === "1" ? Number(confidence.toFixed(2)) : undefined
-        });
-        i += 1;
-        setTimeout(step, 260);
-      }, 550 + Math.random() * 350);
+    if (!source || source.type !== "file" || !source.file){
+      const msg = "RTSP stream processing is not supported yet. Please upload an MP4 or MOV file.";
+      showSourceError(msg);
+      attendanceHint.textContent = msg;
+      return;
     }
-    step();
+
+    const selectedClass = activeClass;
+    const runId = ++activeRunId;
+    clearPollTimer();
+    showSourceError("");
+    lastResults = [];
+    terminalActions.hidden = true;
+    setProcessingControls(true);
+    setRosterState("checking", "[ checking ]");
+    attendanceHint.textContent = "Uploading video for " + selectedClass + "...";
+
+    const formData = new FormData();
+    formData.append("video", source.file);
+    formData.append("class_name", selectedClass);
+
+    fetch(API_BASE_URL + "/jobs/upload", {
+      method: "POST",
+      body: formData
+    }).then(function(res){
+      return parseJsonResponse(res).then(function(data){
+        if (runId !== activeRunId) return;
+        if (!res.ok){
+          throw new Error(extractErrorMessage(data, "Upload failed (HTTP " + res.status + ")."));
+        }
+        if (!data || typeof data.job_id !== "string" || !data.job_id){
+          throw new Error("Server response did not include a job ID.");
+        }
+        attendanceHint.textContent = "Processing video for " + selectedClass + "...";
+        pollJobStatus(data.job_id, runId, selectedClass);
+      });
+    }).catch(function(err){
+      if (runId !== activeRunId) return;
+      const msg = err && err.message ? err.message : "Failed to start attendance processing.";
+      failAttendance(msg);
+    });
   }
 
-  function finishAttendance(){
-    attendanceRunning = false;
-    Array.from(classGrid.children).forEach(function(chip){ chip.disabled = false; });
-    videoZone.removeAttribute("aria-disabled");
-    sourceTabs.forEach(function(t){ t.disabled = false; });
+  function pollJobStatus(jobId, runId, selectedClass){
+    if (runId !== activeRunId) return;
+
+    fetch(API_BASE_URL + "/jobs/" + encodeURIComponent(jobId), {
+      method: "GET"
+    }).then(function(res){
+      return parseJsonResponse(res).then(function(data){
+        if (runId !== activeRunId) return;
+        if (!res.ok){
+          throw new Error(extractErrorMessage(data, "Failed to check job status (HTTP " + res.status + ")."));
+        }
+        if (!data || typeof data.status !== "string"){
+          throw new Error("Invalid status response from server.");
+        }
+
+        if (data.status === "done"){
+          if (!Array.isArray(data.results)){
+            throw new Error("Server returned no attendance results.");
+          }
+          lastResults = normalizeResults(data.results);
+          applyAttendanceResults(lastResults);
+          finishAttendance(selectedClass);
+          return;
+        }
+
+        if (data.status === "failed"){
+          failAttendance(extractErrorMessage(data, "Attendance processing failed."));
+          return;
+        }
+
+        if (data.status === "stopped"){
+          failAttendance("Attendance processing was stopped.");
+          return;
+        }
+
+        if (data.status === "running"){
+          const pct = typeof data.progress === "number" ? Math.round(data.progress * 100) : 0;
+          attendanceHint.textContent = "Processing video for " + selectedClass + " (" + pct + "%)...";
+        } else {
+          attendanceHint.textContent = "Job queued for " + selectedClass + "...";
+        }
+
+        pollTimer = setTimeout(function(){
+          pollJobStatus(jobId, runId, selectedClass);
+        }, POLL_INTERVAL_MS);
+      });
+    }).catch(function(err){
+      if (runId !== activeRunId) return;
+      const msg = err && err.message ? err.message : "Network error while polling attendance status.";
+      failAttendance(msg);
+    });
+  }
+
+  function failAttendance(message){
+    clearPollTimer();
+    activeRunId += 1;
+    setProcessingControls(false);
+    setRosterState("pending", "[ ]");
+    terminalActions.hidden = true;
+    lastResults = [];
+    attendanceHint.textContent = message;
+  }
+
+  function finishAttendance(selectedClass){
+    const labelClass = selectedClass || activeClass;
+    clearPollTimer();
+    activeRunId += 1;
+    setProcessingControls(false);
     terminalActions.hidden = false;
-    attendanceHint.textContent = "Attendance complete for " + activeClass + ".";
+    attendanceHint.textContent = "Attendance complete for " + labelClass + ".";
     if (localStorage.getItem(PREF_SOUND) === "1") playChime();
     if (localStorage.getItem(PREF_AUTO_EXPORT) === "1"){
-      const payload = { class: activeClass, date: new Date().toISOString(), source: describeSource(), students: lastResults };
-      downloadFile("attendance_" + slug(activeClass) + "_" + todayStamp() + ".json", JSON.stringify(payload, null, 2), "application/json");
+      const payload = { class: labelClass, date: new Date().toISOString(), source: describeSource(), students: lastResults };
+      downloadFile("attendance_" + slug(labelClass) + "_" + todayStamp() + ".json", JSON.stringify(payload, null, 2), "application/json");
     }
   }
 
@@ -388,6 +586,8 @@
       const ok = window.confirm("This clears the current video source, class and results. Continue?");
       if (!ok) return;
     }
+    clearPollTimer();
+    activeRunId += 1;
     clearSource();
     activeClass = null;
     Array.from(classGrid.children).forEach(function(chip){ chip.classList.remove("active"); });
